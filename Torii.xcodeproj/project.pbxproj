@@ -1,0 +1,135 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 77;
+    objects = {
+        A10000000000000000000001 = {
+            isa = PBXProject;
+            attributes = { LastSwiftUpdateCheck = 2700; LastUpgradeCheck = 2700; };
+            buildConfigurationList = A10000000000000000000008;
+            developmentRegion = es;
+            knownRegions = (es, Base);
+            mainGroup = A10000000000000000000002;
+            productRefGroup = A10000000000000000000004;
+            preferredProjectObjectVersion = 77;
+            targets = (A10000000000000000000005);
+        };
+        A10000000000000000000002 = {
+            isa = PBXGroup;
+            children = (A10000000000000000000003, A10000000000000000000004);
+            sourceTree = "<group>";
+        };
+        A10000000000000000000003 = {
+            isa = PBXFileSystemSynchronizedRootGroup;
+            path = Torii;
+            sourceTree = "<group>";
+        };
+        A10000000000000000000004 = {
+            isa = PBXGroup;
+            children = (A10000000000000000000006);
+            name = Products;
+            sourceTree = "<group>";
+        };
+        A10000000000000000000005 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A10000000000000000000009;
+            buildPhases = (A10000000000000000000007, A10000000000000000000014);
+            buildRules = ();
+            dependencies = ();
+            fileSystemSynchronizedGroups = (A10000000000000000000003);
+            name = Torii;
+            productName = Torii;
+            productReference = A10000000000000000000006;
+            productType = "com.apple.product-type.application";
+        };
+        A10000000000000000000006 = {
+            isa = PBXFileReference;
+            explicitFileType = wrapper.application;
+            includeInIndex = 0;
+            path = Torii.app;
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        A10000000000000000000007 = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        A10000000000000000000014 = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        A10000000000000000000008 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A10000000000000000000010, A10000000000000000000011);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        A10000000000000000000009 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A10000000000000000000012, A10000000000000000000013);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        A10000000000000000000010 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                SDKROOT = macosx;
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                MACOSX_DEPLOYMENT_TARGET = 27.0;
+                SWIFT_VERSION = 6.0;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                DEBUG_INFORMATION_FORMAT = dwarf;
+            };
+            name = Debug;
+        };
+        A10000000000000000000011 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                SDKROOT = macosx;
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                MACOSX_DEPLOYMENT_TARGET = 27.0;
+                SWIFT_VERSION = 6.0;
+                SWIFT_COMPILATION_MODE = wholemodule;
+                DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+            };
+            name = Release;
+        };
+        A10000000000000000000012 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_IDENTITY = "-";
+                CODE_SIGN_STYLE = Manual;
+                CODE_SIGN_ENTITLEMENTS = Torii/Torii.entitlements;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+                INFOPLIST_FILE = Torii-Info.plist;
+                PRODUCT_BUNDLE_IDENTIFIER = "com.pabdan2003.bruma";
+                PRODUCT_NAME = Torii;
+                CURRENT_PROJECT_VERSION = 27;
+                MARKETING_VERSION = 0.8.1;
+            };
+            name = Debug;
+        };
+        A10000000000000000000013 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_IDENTITY = "-";
+                CODE_SIGN_STYLE = Manual;
+                CODE_SIGN_ENTITLEMENTS = Torii/Torii.entitlements;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+                INFOPLIST_FILE = Torii-Info.plist;
+                PRODUCT_BUNDLE_IDENTIFIER = "com.pabdan2003.bruma";
+                PRODUCT_NAME = Torii;
+                CURRENT_PROJECT_VERSION = 27;
+                MARKETING_VERSION = 0.8.1;
+            };
+            name = Release;
+        };
+    };
+    rootObject = A10000000000000000000001;
+}

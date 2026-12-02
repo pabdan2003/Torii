@@ -1,6 +1,5 @@
-__pycache__/
-*.py[cod]
-.venv/
-build/
-dist/
-*.egg-info/
+.DS_Store
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
