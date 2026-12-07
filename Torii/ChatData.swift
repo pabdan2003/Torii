@@ -2,9 +2,132 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-enum ChatModel: String, Codable, Sendable {
-    // Retained for decoding the author of historical cloud responses.
-    case system, pcc
+struct LocalModel: Codable, Hashable, Sendable {
+    let endpoint: URL?
+    let name: String
+    var importID: UUID? = nil
+
+    static let mlxRoot = URL.applicationSupportDirectory.appending(path: "Torii/MLX", directoryHint: .isDirectory)
+
+    static func importDirectory(_ id: UUID, in root: URL = mlxRoot) -> URL {
+        root.appending(path: "Imports/\(id.uuidString)", directoryHint: .isDirectory)
+    }
+
+    static func importFolder(_ source: URL, into root: URL = mlxRoot) throws -> LocalModel {
+        let accessed = source.startAccessingSecurityScopedResource()
+        defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+        let files = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let contents = try files.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys),
+                                                      options: .skipsHiddenFiles)
+        let candidates = try contents.filter { url in
+            guard ["json", "safetensors", "jinja", "model", "txt", "tiktoken"].contains(url.pathExtension.lowercased()) else {
+                return false
+            }
+            let info = try url.resourceValues(forKeys: keys)
+            guard info.isSymbolicLink != true else {
+                throw ChatError("Elige una carpeta exportada de MLX con archivos completos. Esta contiene enlaces simbólicos.")
+            }
+            return info.isRegularFile == true
+        }
+        let names = Set(candidates.map(\.lastPathComponent))
+        guard names.contains("config.json"), candidates.contains(where: { $0.pathExtension == "safetensors" }) else {
+            throw ChatError("Elige la carpeta MLX que contiene config.json y los pesos .safetensors.")
+        }
+        struct Config: Decodable { let model_type: String }
+        let config = try JSONDecoder().decode(Config.self, from: Data(contentsOf: source.appending(path: "config.json")))
+        guard !config.model_type.isEmpty else { throw ChatError("El archivo config.json no indica el tipo de modelo.") }
+        if names.contains("model.safetensors.index.json") {
+            struct Index: Decodable { let weight_map: [String: String] }
+            let indexURL = source.appending(path: "model.safetensors.index.json")
+            let index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
+            let shards = Set(index.weight_map.values)
+            guard !shards.isEmpty, shards.isSubset(of: names),
+                  shards.allSatisfy({ $0.hasSuffix(".safetensors") }) else {
+                throw ChatError("Faltan fragmentos de los pesos que enumera el índice del modelo.")
+            }
+        }
+        let id = UUID()
+        let folder = importDirectory(id, in: root)
+        let weights = folder.appending(path: "weights", directoryHint: .isDirectory)
+        do {
+            try files.createDirectory(at: weights, withIntermediateDirectories: true)
+            for file in candidates {
+                try files.copyItem(at: file, to: weights.appending(path: file.lastPathComponent))
+            }
+        } catch {
+            try? files.removeItem(at: folder)
+            throw error
+        }
+        return LocalModel(endpoint: nil, name: source.lastPathComponent, importID: id)
+    }
+
+    static func endpoint(from value: String) -> URL? {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var url = URLComponents(string: text.contains("://") ? text : "http://" + text),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              ["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard path.isEmpty || path == "v1" else { return nil }
+        url.path = "/v1"
+        return url.url
+    }
+}
+
+enum ChatModel: Codable, Hashable, Sendable {
+    case system, qwen
+    case pcc // Retenido para leer respuestas históricas.
+    case local(LocalModel)
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let name = try? container.decode(String.self) {
+            switch name {
+            case "system": self = .system
+            case "qwen": self = .qwen
+            case "pcc": self = .pcc
+            default: throw DecodingError.dataCorruptedError(in: container, debugDescription: "Modelo desconocido")
+            }
+        } else {
+            self = .local(try container.decode(LocalModel.self))
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .system: try container.encode("system")
+        case .qwen: try container.encode("qwen")
+        case .pcc: try container.encode("pcc")
+        case .local(let profile): try container.encode(profile)
+        }
+    }
+
+    var usesAgentTools: Bool {
+        switch self {
+        case .qwen, .local: true
+        case .system, .pcc: false
+        }
+    }
+
+    var usesBundledMLX: Bool {
+        switch self {
+        case .qwen: true
+        case .local(let profile): profile.importID != nil
+        default: false
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .system: "Modelo local"
+        case .qwen: "Qwen3.5‑9B (MLX)"
+        case .pcc: "Modelo anterior"
+        case .local(let model): model.name
+        }
+    }
 }
 
 struct ChatImage: Codable, Equatable, Sendable {
@@ -86,11 +209,20 @@ struct ChatTurn: Codable, Equatable, Identifiable, Sendable {
     let prompt: String
     let image: ChatImage?
     var answer: String?
+    var resultImage: ChatImage?
     var answeredBy: ChatModel?
     var contextUsage: ContextUsage?
+    var reachedOutputLimit: Bool?
     var isDesktopAction: Bool?
     var savedFileURL: URL?
     var savedFileBookmark: Data?
+    var document: ChatDocument?
+    var webSources: [ChatWebSource]?
+    var researchQuery: String?
+    var moonContext: String?
+    var moonReceipt: String?
+    var memoryNote: String?
+    var localRecall: [String]?
 
     var savedFileLocation: URL? {
         guard isDesktopAction == true else { return nil }
@@ -118,6 +250,29 @@ struct Conversation: Codable, Equatable, Identifiable {
     var model: ChatModel = .system
     var projectID: UUID?
     var turns: [ChatTurn] = []
+
+    func recall(from conversations: [Conversation], about prompt: String) -> [String] {
+        func words(_ text: String) -> Set<String> {
+            let normalized = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            return Set(normalized.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).filter { $0.count > 2 }.map(String.init))
+        }
+        let query = words(prompt)
+        let records = conversations.filter { $0.id == id || (projectID != nil && $0.projectID == projectID) }
+            .flatMap { chat in
+                chat.turns.reversed().compactMap { item -> String? in
+                    if let note = item.memoryNote { return "Nota guardada a petición del usuario: \(note)" }
+                    if let receipt = item.moonReceipt { return String("Operación anterior de Moon: \(item.prompt) → \(receipt)".prefix(750)) }
+                    return nil
+                }
+            }
+        let ranked: [(item: String, order: Int, matches: Int)] = records.enumerated().map { index, record in
+            (record, index, words(record).intersection(query).count)
+        }
+        let sorted = ranked.sorted { left, right in
+            left.matches == right.matches ? left.order < right.order : left.matches > right.matches
+        }
+        return sorted.prefix(3).map { $0.item }
+    }
 
     var savedResults: [ChatTurn] {
         var seen: Set<URL> = []

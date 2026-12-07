@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import ImageIO
 import UniformTypeIdentifiers
 import Foundation
@@ -31,17 +32,168 @@ private final class TestInference: ChatInference {
 struct Smoke {
     @MainActor
     static func main() async throws {
+        let previousModel = UserDefaults.standard.data(forKey: "selectedInferenceModel")
+        UserDefaults.standard.removeObject(forKey: "selectedInferenceModel")
+        defer { UserDefaults.standard.set(previousModel, forKey: "selectedInferenceModel") }
         let directory = URL.temporaryDirectory.appending(path: "BrumaSmoke-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let archive = ChatArchive(directory: directory)
+        let modelFixture = directory.appending(path: "MLX de prueba")
+        let importedRoot = directory.appending(path: "Importados")
+        try FileManager.default.createDirectory(at: modelFixture, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen3_5"}"#.utf8).write(to: modelFixture.appending(path: "config.json"))
+        try Data(#"{"weight_map":{"example":"model.safetensors"}}"#.utf8).write(
+            to: modelFixture.appending(path: "model.safetensors.index.json"))
+        do {
+            _ = try LocalModel.importFolder(modelFixture, into: importedRoot)
+            preconditionFailure("Se importó una carpeta sin pesos.")
+        } catch is ChatError {}
+        try Data("pesos".utf8).write(to: modelFixture.appending(path: "model.safetensors"))
+        try Data("archivo ajeno al modelo".utf8).write(to: modelFixture.appending(path: "extra.py"))
+        let imported = try LocalModel.importFolder(modelFixture, into: importedRoot)
+        let importID = try require(imported.importID, "Sin identificador de importación")
+        let copied = importedRoot.appending(path: "Imports/\(importID.uuidString)/weights")
+        let copiedNames = try FileManager.default.contentsOfDirectory(atPath: copied.path)
+        precondition(Set(copiedNames) == ["config.json", "model.safetensors.index.json", "model.safetensors"])
+        let encodedImport = try JSONEncoder().encode(ChatModel.local(imported))
+        let decodedImport = try JSONDecoder().decode(ChatModel.self, from: encodedImport)
+        precondition(decodedImport == .local(imported) && decodedImport.usesBundledMLX)
         let test = TestInference()
         let state = ChatState(archive: archive, inference: test)
         let id = try require(state.selected?.id, "Sin chat inicial")
+        let previousCatalog = UserDefaults.standard.data(forKey: "localInferenceModels")
+        defer { UserDefaults.standard.set(previousCatalog, forKey: "localInferenceModels") }
+        let duplicate = try LocalModel.importFolder(modelFixture, into: importedRoot)
+        try state.addLocalModel(imported)
+        try state.addLocalModel(duplicate)
+        state.selectModel(.local(imported), in: id)
+        precondition(state.selectedModel == .local(imported))
+        try state.removeLocalModel(imported, from: importedRoot)
+        precondition(state.selectedModel == .system && !state.localModels.contains(imported))
+        precondition(!FileManager.default.fileExists(atPath: copied.path) && state.localModels.contains(duplicate))
+        precondition(FileManager.default.fileExists(atPath: modelFixture.appending(path: "model.safetensors").path))
+        let reloadedCatalog = ChatState(archive: archive, inference: test)
+        precondition(!reloadedCatalog.localModels.contains(imported) && reloadedCatalog.selectedModel == .system)
+
+
+        let textFile = directory.appending(path: "apuntes.txt")
+        try "El devanado de campo está en paralelo.".write(to: textFile, atomically: true, encoding: .utf8)
+        await state.attachDocument(.success(textFile), to: id)
+        precondition(state.drafts[id]?.document?.excerpt == "El devanado de campo está en paralelo.")
+        let document = try require(state.drafts[id]?.document, "Sin adjunto de texto")
+        let archivedDocument = try JSONDecoder().decode(ChatTurn.self, from: JSONEncoder().encode(ChatTurn(prompt: "Resume", image: nil, document: document)))
+        precondition(archivedDocument.document == document)
+        state.drafts[id] = nil
+        try String(repeating: "a", count: 6000).write(to: textFile, atomically: true, encoding: .utf8)
+        let excerpt = try ChatDocument.read(textFile)
+        precondition(excerpt.truncated && excerpt.excerpt.count == ChatDocument.characterLimit)
+        try Data([0, 1, 2]).write(to: textFile)
+        precondition((try? ChatDocument.read(textFile)) == nil)
+        let pdfFile = directory.appending(path: "apuntes.pdf")
+        var mediaBox = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let pdf = try require(CGContext(pdfFile as CFURL, mediaBox: &mediaBox, nil), "No se pudo crear el PDF de prueba")
+        pdf.beginPDFPage(nil)
+        pdf.textPosition = CGPoint(x: 20, y: 140)
+        CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: "Campo de motor CC")), pdf)
+        pdf.endPDFPage()
+        pdf.closePDF()
+        let pdfExcerpt = try ChatDocument.read(pdfFile)
+        precondition(pdfExcerpt.excerpt.contains("Página 1") && pdfExcerpt.excerpt.contains("Campo de motor CC"))
 
         precondition(DesktopIntent(text: "¿Puedes tomar una captura de pantalla de mi escritorio?") == .capture(screen: true))
         precondition(DesktopIntent(text: "Toma una captura de Safari") == .capture(screen: false))
+        precondition(DesktopIntent(text: "Que ves en mi pantalla?") == .capture(screen: true))
         precondition(DesktopIntent(text: "Abre Calculadora") == .openApp("Calculadora"))
+        precondition(DesktopIntent(text: "abri la terminal por favor") == .openApp("la terminal"))
+        precondition(DesktopIntent(text: "¿Me podés abrir la Terminal?") == .openApp("la Terminal"))
+        precondition(DesktopApp.resolve("la terminal")?.url == DesktopApp.resolve("Terminal")?.url)
+        precondition(DesktopApp.resolve("Terminal") != nil)
+        precondition(FastfetchQuery.matches("abrite una terminal ejecuta el comando fastfetch y devuelveme una foto de lo que obtengas"))
+        precondition(FastfetchQuery.matches("Abre Terminal y ejecuta fastfetch."))
+        precondition(!FastfetchQuery.matches("Abre Terminal y ejecuta fastfetch --config archivo.jsonc"))
+        precondition(!FastfetchQuery.matches("Abre Terminal y ejecuta fastfetch; echo hola"))
+        precondition(!FastfetchQuery.matches("¿Qué hace fastfetch?"))
+        let quoted = """
+        mkdir -p ~/Modelos/Bonsai
+        cd ~/Modelos/Bonsai
+        printf '%s\\n' "hola"
+        """
+        let recentCommands = ChatTurn(prompt: "¿Qué pasos sigo?", image: nil, answer: "```bash\n\(quoted)\n```")
+        let failedOpen = ChatTurn(prompt: "Abre Terminal", image: nil, answer: "Abrí Terminal.")
+        let recovered = try require(
+            TerminalCommand.requested(in: "pero no ejecutaste los comandos", after: [recentCommands, failedOpen]),
+            "Sin comandos recuperados"
+        )
+        precondition(recovered.text == quoted && recovered.shell == "bash")
+        let directCommand = try TerminalCommand.requested(in: "Ejecuta estos comandos en Terminal:\n\(quoted)", after: [])
+        precondition(directCommand?.text == quoted && directCommand?.shell == "zsh")
+        let politeInline = try TerminalCommand.requested(in: "ejecuta estos comandos por favor: \(quoted)", after: [])
+        let politeBlock = try TerminalCommand.requested(in: "Ejecuta esto, por favor:\n\(quoted)", after: [])
+        let politeReference = try TerminalCommand.requested(in: "ejecuta estos comandos por favor:", after: [recentCommands])
+        let literalCourtesy = try TerminalCommand.requested(in: "ejecuta esto:\nprintf 'por favor:'", after: [])
+        precondition(politeInline?.text == quoted && politeBlock?.text == quoted && politeReference?.text == quoted)
+        precondition(literalCourtesy?.text == "printf 'por favor:'")
+        let pastedRequest = ChatTurn(prompt: "ejecuta esto en la terminal:\n\(quoted)", image: nil, answer: "Abrí Terminal.")
+        let pasted = try TerminalCommand.requested(in: pastedRequest.prompt, after: [])
+        let retried = try TerminalCommand.requested(in: "pero no ejecutaste los comandos", after: [pastedRequest])
+        precondition(pasted?.text == quoted && retried == pasted)
+        let shortRequest = "ejecuta esto \n\(quoted)"
+        let shortCommand = try TerminalCommand.requested(in: shortRequest, after: [])
+        precondition(shortCommand?.text == quoted)
+        let launchOnly = ChatTurn(prompt: "abre una terminal", image: nil, answer: "Abrí «Terminal».", isDesktopAction: true)
+        let colonRequest = "ejecuta: \(quoted)"
+        let colonCommand = try TerminalCommand.requested(in: colonRequest, after: [launchOnly])
+        let wrongLaunch = ChatTurn(prompt: colonRequest, image: nil, answer: "Abrí «Terminal».", isDesktopAction: true)
+        let confirmedRetry = try TerminalCommand.requested(in: "si, ejecutalo", after: [launchOnly, wrongLaunch])
+        let customCommand = try TerminalCommand.requested(in: "corre:\nmi_herramienta --version", after: [])
+        precondition(colonCommand?.text == quoted && confirmedRetry == colonCommand)
+        precondition(customCommand?.text == "mi_herramienta --version")
+        precondition(TerminalCommand.statusAnswer(to: "¿Ya lo ejecutaste?", after: [launchOnly, wrongLaunch])?.contains("no se enviaron") == true)
+        let invented = ChatTurn(prompt: shortRequest, image: nil, answer: TerminalCommand.submittedMessage, answeredBy: .qwen)
+        let unverified = TerminalCommand.statusAnswer(to: "¿En dónde lo ejecutaste?", after: [invented])
+        precondition(unverified?.contains("no hay una acción de Terminal registrada") == true)
+        let verified = ChatTurn(prompt: shortRequest, image: nil, answer: TerminalCommand.submittedMessage, isDesktopAction: true)
+        let received = TerminalCommand.statusAnswer(to: "¿En dónde lo ejecutaste?", after: [verified])
+        precondition(received?.contains("todavía no tiene confirmación de que terminaron") == true)
+        let instructionsOnly = try TerminalCommand.requested(in: "¿Cómo ejecuto los comandos en Terminal?", after: [recentCommands])
+        precondition(instructionsOnly == nil)
+        let receipt = recovered.event().paramDescriptor(forKeyword: 0x2d2d2d2d)?.stringValue
+        let encodedCommand = Data(("cd -- \"$HOME\"\n" + quoted).utf8).base64EncodedString()
+        precondition(receipt?.contains(encodedCommand) == true)
+        let target = NSAppleEventDescriptor(string: "pestaña de prueba")
+        precondition(recovered.event(in: target).paramDescriptor(forKeyword: 0x6b66696c)?.stringValue == target.stringValue)
+        precondition(DesktopApp.resolve("una terminal")?.url == DesktopApp.resolve("Terminal")?.url)
+        let versionQuestion = "como consulo mi version de mac OS en la terminal?"
+        let versionFollowUp = "abre una terminal y ejecutalo"
+        precondition(MacVersionQuery.asksForInstructions(versionQuestion))
+        precondition(!MacVersionQuery.asksForInstructions("¿Cómo consulto la versión de macOS en la terminal y la actualizo?"))
+        precondition(MacVersionQuery.requestsExecution(versionFollowUp, previousPrompt: versionQuestion))
+        precondition(!MacVersionQuery.requestsExecution(versionFollowUp, previousPrompt: "Explícame cómo abro un archivo"))
+        precondition(!MacVersionQuery.requestsExecution("abre Terminal y ejecuta sw_vers -productVersion && echo hola", previousPrompt: versionQuestion))
+        let systemVersion = try MacVersionQuery.read()
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        precondition(systemVersion == "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)" ||
+                     (os.patchVersion == 0 && systemVersion == "\(os.majorVersion).\(os.minorVersion)"))
+        precondition(DesktopIntent(text: "Hay una aplicación llamada Moon, ¿la ves?") == .findApp("Moon"))
+        precondition(DesktopIntent(text: "¿Ves la app «Moon»?") == .findApp("Moon"))
+        precondition(DesktopIntent(text: "Abre Moon") == .openApp("Moon"))
+        precondition(DesktopIntent(text: "Hola Torii, abre moon y dime que ves en el canvas") ==
+                     .useApp(app: "moon", instruction: "dime que ves en el canvas"))
+        precondition(DesktopIntent(text: "interesante, abre Moon, ya está instalado en esta MAc") == .openApp("Moon"))
+        precondition(DesktopIntent(text: "Perfecto, abre Calculadora, la tengo instalada aquí") == .openApp("Calculadora"))
+        precondition(DesktopIntent(text: "Interesante, no abras Moon, ya está instalado") == nil)
+        precondition(DesktopIntent(text: "Perfecto, ¿cómo abro Moon?") == nil)
+        precondition(DesktopIntent(text: "Perfecto, ¿podrías abrir Moon?") == .openApp("Moon"))
+        precondition(DesktopIntent(text: "Interesante, ¿ves la app Moon?") == .findApp("Moon"))
+        precondition(DesktopIntent(text: "Abre Moon, borra el circuito") == .useApp(app: "Moon", instruction: "borra el circuito"))
+        precondition(DesktopIntent(text: "¿Qué es un transistor?") == nil)
+        precondition((try? DesktopApp.selected(at: textFile)) == nil)
+        precondition(DesktopIntent(text: "No abras Terminal") == nil)
+        precondition(SpotifyRequest.isMentioned(in: "¿Me enseñas mi Wrapped?"))
+        precondition(!SpotifyRequest.isMentioned(in: "Una palabra: unwrapped"))
+        precondition(DesktopIntent(text: "No pongas Kanye West en Spotify") == nil)
+        precondition(SpotifyRequest.searchURL(for: "Beyoncé & Jay-Z")?.absoluteString == "spotify:search:Beyonc%C3%A9%20%26%20Jay-Z")
         precondition(DesktopIntent(text: "Por favor, abre la app «Notas».") == .openApp("Notas"))
         precondition(DesktopIntent(text: "Explícame cómo abrir una app") == nil)
         precondition(DesktopIntent(text: "Abre /tmp/archivo") == nil)
@@ -56,6 +208,17 @@ struct Smoke {
         let university = "Abre safari y abre la pagina de la universidad mariano galvez"
         precondition(DesktopIntent(text: university) ==
                      .openPage(app: "safari", destination: "la universidad mariano galvez"))
+        for (command, target) in [
+            ("Abre Safari en la página de la Mariano Gálvez", "la Mariano Gálvez"),
+            ("Abre en Safari la página de la Mariano Gálvez", "la Mariano Gálvez"),
+            ("Abre la página de la Mariano Gálvez en Safari", "la Mariano Gálvez"),
+            ("Abre Safari en https://umg.edu.gt/", "https://umg.edu.gt/")
+        ] {
+            precondition(DesktopIntent(text: command) == .openPage(app: "Safari", destination: target))
+            precondition(WebDestination.url(for: target)?.host == "umg.edu.gt")
+        }
+        precondition(DesktopApp.resolve("Safari.app") != nil)
+        precondition(DesktopApp.indexedAppURLs(named: "Torii Smoke App Inexistente").isEmpty)
         precondition(WebDestination.url(for: "Universidad Mariano Gálvez")?.host == "umg.edu.gt")
         precondition(WebDestination.url(for: "example.org/a")?.absoluteString == "https://example.org/a")
         precondition(WebDestination.explicitURL("https://example.org@otro.org") == nil)
@@ -393,6 +556,203 @@ struct Smoke {
         precondition(remaining.isEmpty)
         print("Correcto: órdenes de escritorio, HEX, historial antiguo, adjunto, streaming, cambio de chat, cancelación, reintento, contexto y proyectos.")
 
+        if CommandLine.arguments.contains("--mlx-fixture") {
+            state.newChat()
+            let mlxID = try require(state.selected?.id, "Sin chat para MLX")
+            state.selectModel(.qwen, in: mlxID)
+            try await wait { state.status.isReady }
+            state.drafts[mlxID] = .init(text: "Describe un transistor.")
+            let selected = try require(state.selected, "Sin chat para medir contexto MLX")
+            let measured = try await state.localContext(for: selected, draft: .init(text: "Describe un transistor."))
+            precondition(measured == ContextUsage(tokens: 21, limit: 262144))
+            state.send(in: mlxID)
+            try await wait { state.generation == nil }
+            let saved = try require(archive.load().first(where: { $0.id == mlxID }), "Chat MLX no guardado")
+            precondition(saved.model == .qwen && saved.turns.last?.answeredBy == .qwen)
+            precondition(saved.turns.last?.answer == "Respuesta verificada.")
+            precondition(saved.turns.last?.contextUsage == ContextUsage(tokens: 25, limit: 262144))
+            let reopened = ChatState(archive: archive, inference: test)
+            precondition(reopened.selected?.model == .qwen)
+            print("Correcto: disponibilidad, streaming y persistencia del proveedor MLX con servidor de prueba.")
+            let port = ProcessInfo.processInfo.environment["TORII_TEST_MLX_PORT"] ?? "18765"
+            precondition(LocalModel.endpoint(from: "https://example.com/v1") == nil)
+            precondition(LocalModel.endpoint(from: "http://127.0.0.1@outside.example") == nil)
+            let models = try await MLXChatModel.discover(at: "127.0.0.1:\(port)")
+            let profile = try require(models.first(where: { $0.name.hasPrefix("/") }), "No apareció el modelo en el catálogo")
+            let savedSetting = UserDefaults.standard.data(forKey: "localInferenceModels")
+            defer { UserDefaults.standard.set(savedSetting, forKey: "localInferenceModels") }
+            try state.addLocalModel(profile)
+            try state.addLocalModel(profile)
+            precondition(state.localModels.filter { $0 == profile }.count == 1)
+            let connected = MLXChatModel(profile: profile)
+            await connected.probe()
+            precondition(connected.status().isReady)
+            let plan = try await connected.plan("Lee el esquema de Moon.", webAllowed: false)
+            precondition(plan?.action == .inspect)
+            let astable = try await connected.plan("En Moon arma un circuito 555 astable con un LED", webAllowed: false)
+            precondition(astable?.action == .create555Astable)
+            let limited = try await connected.generate(
+                history: [], turn: ChatTurn(prompt: "Respuesta larga.", image: nil)
+            ) { _ in }
+            precondition(limited.reachedOutputLimit && limited.text == "Respuesta verificada.")
+            state.newChat()
+            let localID = try require(state.selected?.id, "Sin conversación para el modelo conectado")
+            precondition(localID != mlxID && state.selected?.model == .qwen)
+            state.selectModel(.local(profile), in: localID)
+            state.selectedID = mlxID
+            precondition(state.selected?.model == .local(profile))
+            let beforeSending = ChatState(archive: archive, inference: test)
+            precondition(beforeSending.selected?.id == mlxID && beforeSending.selected?.model == .local(profile))
+            state.selectedID = localID
+            try await wait { state.status.isReady }
+            state.drafts[localID] = .init(text: "Describe un transistor.")
+            state.send(in: localID)
+            try await wait { state.generation == nil }
+            let local = try require(archive.load().first(where: { $0.id == localID }), "Chat conectado no guardado")
+            precondition(local.model == .local(profile) && local.turns.last?.answer == "Respuesta verificada.")
+            let restarted = ChatState(archive: archive, inference: test)
+            precondition(restarted.localModels.contains(profile) && restarted.selected?.model == .local(profile))
+            let previousChat = try archive.load().first(where: { $0.id == mlxID })
+            precondition(previousChat?.turns.last?.answeredBy == .qwen)
+            print("Correcto: descubrimiento, registro persistente, chat y plan de Moon con un proveedor local.")
+        }
+
+        precondition(WebResearch.validAutomaticQuery("Documentación actual de Moon EDA"))
+        precondition(!WebResearch.validAutomaticQuery("mi contraseña de Moon"))
+        precondition(!WebResearch.validAutomaticQuery("circuito en /Users/documentos"))
+        if CommandLine.arguments.contains("--moon-tools") {
+            let mlx = MLXChatModel()
+            await mlx.probe()
+            let fact = try await mlx.plan("Recuerda que el voltaje nominal de este proyecto es 5 V.", webAllowed: false)
+            guard fact?.action == .rememberNote else { throw ChatError("No seleccionó la memoria local.") }
+            let projectID = UUID()
+            var note = ChatTurn(prompt: "Recuerda el voltaje", image: nil)
+            note.memoryNote = "Voltaje nominal 5 V"
+            var saved = Conversation(projectID: projectID)
+            saved.turns = [note]
+            let reopened = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(saved))
+            let nextChat = Conversation(projectID: projectID)
+            precondition(nextChat.recall(from: [reopened], about: "voltaje").first?.contains("5 V") == true)
+            precondition(Conversation().recall(from: [reopened], about: "voltaje").isEmpty)
+            let prompt = "Cambia R1 a 470 ohmios en Moon y después simula en DC."
+            let route = try await mlx.plan(prompt, webAllowed: false)
+            guard route?.action == .workMoon else { throw ChatError("Ruta: \(String(describing: route?.action))") }
+            let sheet = #"{"components":[{"name":"R1","type":"R","value":"330","pinCount":2}],"wireCount":8,"revision":"fixture"}"#
+            let planned = try await mlx.plan(prompt, webAllowed: false, moonResults: [sheet])
+            guard planned?.action == .edit, planned?.edits?.count == 1,
+                  let edit = planned?.edits?.first, edit.kind == "set_value", edit.target == "R1", edit.value == 470 else {
+                throw ChatError("Plan de edición incorrecto: \(String(describing: planned))")
+            }
+            let verified = sheet.replacingOccurrences(of: "330", with: "470")
+            let applied = #"{"message":"Moon aplicó la edición. Puedes deshacerla.","applied":["Cambiar R1 (R) a 470 Ω"]}"#
+            let next = try await mlx.plan(prompt, webAllowed: false, moonResults: [applied, verified], moonActions: [.answer, .simulateDC])
+            guard next?.action == .simulateDC else { throw ChatError("Siguiente paso: \(String(describing: next?.action))") }
+            print("Correcto: Qwen pidió editar R1, leyó el resultado y pidió simular.")
+        }
+
+        if CommandLine.arguments.contains("--moon-e2e") || CommandLine.arguments.contains("--oscillator-e2e") {
+            let oscillator = CommandLine.arguments.contains("--oscillator-e2e")
+            state.newChat()
+            let chatID = try require(state.selected?.id, "Sin chat para Moon")
+            state.selectModel(.qwen, in: chatID)
+            try await wait { state.status.isReady }
+            state.drafts[chatID] = .init(text: oscillator ? "En Moon arma un oscilador RC analógico con un 741 y un LED." :
+                                            "Cambia R1 a 470 ohmios en Moon y después simula en DC.")
+            state.send(in: chatID)
+            for _ in 0..<600 where state.generation != nil { try await Task.sleep(for: .milliseconds(200)) }
+            let reply = try archive.load().first(where: { $0.id == chatID })?.turns.last?.moonReceipt ?? ""
+            let expected = oscillator ? ["LM741", "1.34 Hz", "3.88 mA"] : ["470", "Simulación DC", "mA"]
+            guard expected.allSatisfy(reply.contains) else {
+                throw ChatError("Moon no completó la edición y simulación: \(reply) \(state.notices[chatID] ?? "")")
+            }
+            print(reply)
+        }
+
+        if CommandLine.arguments.contains("--mlx-vision") {
+            let mlx = MLXChatModel()
+            await mlx.probe { print($0.text) }
+            precondition(mlx.status().acceptsImages)
+            let current = try require(try await mlx.plan("Busca fuentes públicas sobre la versión más reciente de macOS.", webAllowed: true),
+                                      "No hubo decisión para una pregunta actual")
+            precondition(current.action == .web && WebResearch.validAutomaticQuery(current.query))
+            let stable = try require(try await mlx.plan("¿Qué es un transistor?", webAllowed: true), "No hubo decisión para una definición")
+            precondition(stable.action == .answer)
+            let opensMoon = try await mlx.plan("intenata abrir moon", webAllowed: true)
+            precondition(opensMoon?.action == .openApp && opensMoon?.query.lowercased() == "moon")
+            let ledPrompt = "modifica ese circuito, elimina los componentes no necesarios. Quiero un circuito que encienda un led"
+            let moonHistory = [ChatTurn(prompt: "Estoy trabajando en Moon EDA.", image: nil, answer: "Entendido."),
+                               ChatTurn(prompt: "El esquema tiene una fuente y dos resistencias.", image: nil, answer: "Entendido.")]
+            let variants: [(String, [ChatTurn], MLXChatModel.Plan.Action)] = [
+                ("Hola Torii, abre moon y dime que ves en el canvas", [], .inspect),
+                ("¿Cómo puedo abrir Moon?", [], .answer),
+                (ledPrompt, [], .replaceWithLED),
+                ("Dale, procedé con ese cambio.", [ChatTurn(prompt: ledPrompt, image: nil)], .replaceWithLED),
+                ("Quiero saber qué componentes hay en la hoja activa de Moon; pon la aplicación en marcha si todavía está cerrada.", [], .inspect),
+                ("Échale un ojo al esquema de esa app y dime qué piezas hay.", moonHistory, .inspect),
+                ("Pon en primer plano el editor que mencioné.", moonHistory, .openApp),
+                ("No abras esa app. ¿Qué significa GND?", moonHistory, .answer),
+                ("¿Cómo podría quitar todos los elementos de la hoja?", moonHistory, .answer),
+                ("Borra todo salvo la fuente.", moonHistory, .answer)
+            ]
+            var failures: [String] = []
+            for (prompt, context, expected) in variants {
+                let plan = try await mlx.plan(prompt, history: context, webAllowed: true)
+                if plan?.action != expected {
+                    failures.append("\(prompt) → \(plan?.action.rawValue ?? "sin acción"); esperaba \(expected.rawValue)")
+                }
+            }
+            if !failures.isEmpty { throw ChatError(failures.joined(separator: "\n")) }
+            let new = try await mlx.plan("Crea un circuito que encienda un LED.", webAllowed: true)
+            precondition(new?.action == .createLED)
+            let imageFile = URL(filePath: try require(CommandLine.arguments.last, "Falta ruta de la imagen"))
+            let image = try ChatImage(url: imageFile)
+            let visual = try await mlx.generate(history: [], turn: ChatTurn(prompt: "Di solo la forma y el color de la figura central.", image: image)) { _ in }
+            precondition(visual.text.localizedCaseInsensitiveContains("verde"))
+            precondition(visual.text.folding(options: .diacriticInsensitive, locale: nil).localizedCaseInsensitiveContains("triang"))
+            print("Correcto: visión real y decisión semántica sobre cuándo buscar en internet.")
+        }
+
+        if CommandLine.arguments.contains("--moon-live") {
+            let mlx = MLXChatModel()
+            await mlx.probe()
+            let plan = try require(try await mlx.plan("Inspecciona la netlist de mi circuito abierto en Moon.", webAllowed: true),
+                                   "Qwen no propuso una acción de Moon")
+            precondition(plan.action == .inspect)
+            let result = try await MoonBridge.perform(plan.action)
+            let snapshot = try require(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any], "Moon devolvió un formato incorrecto")
+            precondition(!(snapshot["components"] as? [Any] ?? []).isEmpty)
+            precondition(!(snapshot["connections"] as? [String: String] ?? [:]).isEmpty)
+            let draft = ChatTurn(prompt: "¿Qué componentes hay en Moon?", image: nil, moonContext: result)
+            let answer = try await mlx.generate(history: [], turn: draft) { _ in }
+            precondition(!answer.text.isEmpty)
+            print("Correcto: Qwen seleccionó inspección, Torii recibió la netlist de Moon y Qwen contestó con ese estado.")
+        }
+
+        if CommandLine.arguments.contains("--research") {
+            let sources = try await WebResearch.search("motor de corriente continua")
+            precondition(!sources.isEmpty && sources.allSatisfy { !$0.excerpt.isEmpty && $0.url.scheme == "https" })
+            print("Correcto: consulta real y extractos web con enlaces. \(sources.map(\.title))")
+        }
+
+        if CommandLine.arguments.contains("--spotify") {
+            let requests: [(String, String?, DesktopIntent?)] = [
+                ("ahora busca en spotify mi top de canciones", nil, .spotify(.personalTop)),
+                ("busca en spotify una playlist de mi top de canciones 2026", nil, .spotify(.wrapped(2026))),
+                ("abre spotify, vamos a ver mi wrapped", nil, .spotify(.wrapped(nil))),
+                ("Me apetece escuchar a Björk, lo hacemos en Spotify", nil, .spotify(.search("Björk", playbackRequested: true))),
+                ("¿Puedes localizar a Daft Punk dentro de Spotify?", nil, .spotify(.search("Daft Punk", playbackRequested: false))),
+                ("Ahora sí, pon algo suyo", "Busca a Rosalía en Spotify", .spotify(.search("Rosalía", playbackRequested: true))),
+                ("No pongas música en Spotify", nil, nil),
+                ("¿Qué es Spotify?", nil, nil),
+                ("Sí, pero no abras la app", "Abre Spotify", nil)
+            ]
+            for (text, previous, expected) in requests {
+                let interpreted = await DesktopInterpreter.interpretSpotify(text, previous: previous)
+                guard interpreted == expected else { throw ChatError("\(text): \(String(describing: interpreted))") }
+                print("Correcto: \(text)")
+            }
+        }
+
         if CommandLine.arguments.contains("--native") {
             let models = AppleChatModels()
             let local = models.status()
@@ -402,6 +762,17 @@ struct Smoke {
             var snapshots = 0
             let answer = try await models.generate(history: [], turn: firstTurn) { _ in snapshots += 1 }
             precondition(snapshots > 0)
+            var oldRefusal = ChatTurn(prompt: "¿Qué es un arranque en derivación?", image: nil)
+            oldRefusal.answer = "No puedo proporcionar definiciones técnicas. Solo Torii puede confirmar que un archivo existe o que se guardó."
+            var oldIdentity = ChatTurn(prompt: "¿Tú eres Torii?", image: nil)
+            oldIdentity.answer = "No soy Torii. Soy un modelo de lenguaje desarrollado por Apple."
+            let identity = try await models.generate(history: [oldIdentity], turn: ChatTurn(prompt: "¿Cómo te llamas?", image: nil)) { _ in }
+            precondition(identity.text.localizedCaseInsensitiveContains("Torii") && !identity.text.localizedCaseInsensitiveContains("no soy Torii"), identity.text)
+            let electronics = try await models.generate(history: [oldRefusal], turn: ChatTurn(prompt: "¿Qué es un transistor?", image: nil)) { _ in }
+            precondition(electronics.text.localizedCaseInsensitiveContains("semiconductor") ||
+                         (electronics.text.localizedCaseInsensitiveContains("interruptor") &&
+                          electronics.text.localizedCaseInsensitiveContains("amplifi")), electronics.text)
+            print("Correcto: identidad de Torii y respuesta técnica con historial anterior.")
             let baseline = try await models.localContext(history: [], draft: nil)
             let withDraft = try await models.localContext(history: [], draft: firstTurn)
             precondition(baseline.limit > 0 && withDraft.tokens > baseline.tokens)

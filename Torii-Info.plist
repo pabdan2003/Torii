@@ -4,7 +4,20 @@
 <dict>
     <key>CFBundleIconFile</key>
     <string>ToriiIcon</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>127.0.0.1</key>
+            <dict>
+                <key>NSExceptionAllowsInsecureHTTPLoads</key>
+                <true/>
+            </dict>
+        </dict>
+    </dict>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Torii captura la pantalla o ventana que eliges para adjuntarla al chat.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Torii envía a Terminal los comandos que revisas y confirmas en el chat.</string>
 </dict>
 </plist>

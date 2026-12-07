@@ -1,153 +1,178 @@
 import SwiftUI
 @preconcurrency import ScreenCaptureKit
+import VideoToolbox
 
 struct WindowCapture: View {
-    private enum Target: Hashable {
-        case window(CGWindowID)
-        case screen(CGDirectDisplayID)
-    }
-
+    var preferScreen: Bool
     var onCapture: (ChatImage) -> Void
     var onImport: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var windows: [SCWindow] = []
-    @State private var displays: [SCDisplay] = []
-    @State private var ownApps: [SCRunningApplication] = []
-    @State private var selected: Target?
-    @State private var showingScreens: Bool
-    @State private var busy = true
-    @State private var visible = true
-    @State private var error: String?
-
-    init(preferScreen: Bool, onCapture: @escaping (ChatImage) -> Void, onImport: @escaping () -> Void) {
-        _showingScreens = State(initialValue: preferScreen)
-        self.onCapture = onCapture
-        self.onImport = onImport
-    }
+    @State private var capture = ScreenSelection()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Capturar pantalla o ventana").font(.title3.bold())
-            Text("Elige qué quieres capturar. La vista previa aparecerá en el borrador.")
+            Text("Elige qué compartir con Torii en el selector de macOS. Revisa la captura en el borrador antes de enviarla.")
                 .foregroundStyle(.secondary)
-            if let error {
+
+            if let error = capture.error {
                 Text(error).font(.callout)
-                Text("Para guardar una captura manualmente, pulsa ⇧⌘4 y selecciona un área. Pulsa Espacio si prefieres capturar una ventana.")
+                Text("También puedes tomar una captura con ⇧⌘4 y adjuntarla aquí.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else if !busy || !displays.isEmpty {
-                Picker("Qué capturar", selection: $showingScreens) {
-                    Text("Ventanas").tag(false)
-                    Text("Pantallas").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: showingScreens) { selected = nil }
-
-                List(selection: $selected) {
-                    if showingScreens {
-                        ForEach(Array(displays.enumerated()), id: \.element.displayID) { index, display in
-                            Label("Pantalla \(index + 1) · \(display.width) × \(display.height)", systemImage: "display")
-                                .tag(Target.screen(display.displayID))
-                        }
-                    } else {
-                        ForEach(windows, id: \.windowID) { window in
-                            let appName = window.owningApplication?.applicationName ?? "Ventana"
-                            let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(title.isEmpty ? appName : title).lineLimit(1)
-                                if !title.isEmpty { Text(appName).font(.caption).foregroundStyle(.secondary) }
-                            }
-                            .tag(Target.window(window.windowID))
-                        }
-                    }
-                }
-                .frame(height: 220)
-                if !showingScreens, windows.isEmpty {
-                    Text("Abre una ventana de otra app y reintenta, o elige Pantallas.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
             }
+
             HStack {
-                if busy { ProgressView().controlSize(.small).accessibilityLabel("Preparando captura") }
                 Button("Adjuntar archivo…", action: onImport)
                 Spacer()
                 Button("Cancelar") { dismiss() }.keyboardShortcut(.cancelAction)
-                if error != nil || (windows.isEmpty && !showingScreens) {
-                    Button("Reintentar") { Task { await loadTargets() } }
-                        .disabled(busy)
+                if capture.busy {
+                    ProgressView().controlSize(.small).accessibilityLabel("Preparando captura")
                 }
-                Button("Capturar") { Task { await capture() } }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(busy || selected == nil)
+                Button(preferScreen ? "Elegir pantalla" : "Elegir ventana o pantalla") {
+                    capture.choose(preferScreen: preferScreen, onCapture: onCapture)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(capture.busy)
             }
         }
         .padding(24)
         .frame(width: 490)
-        .task { await loadTargets() }
-        .onDisappear { visible = false }
+        .onDisappear { capture.close() }
     }
+}
 
-    private func loadTargets() async {
-        guard visible else { return }
-        busy = true
-        defer { busy = false }
+@Observable
+@MainActor
+private final class ScreenSelection: NSObject, SCContentSharingPickerObserver {
+    private(set) var busy = false
+    private(set) var error: String?
+    @ObservationIgnored private var onCapture: ((ChatImage) -> Void)?
+    @ObservationIgnored private var captureTask: Task<Void, Never>?
+
+    func choose(preferScreen: Bool, onCapture: @escaping (ChatImage) -> Void) {
+        guard !busy else { return }
         error = nil
-        selected = nil
-        windows = []
-        displays = []
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            error = "Activa Torii en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema. Si macOS te lo pide, vuelve a abrir Torii."
-            return
-        }
-        do {
-            let available = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            guard visible, !Task.isCancelled else { return }
-            ownApps = available.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
-            displays = available.displays
-            windows = available.windows.filter { window in
-                window.windowLayer == 0 && window.frame.width > 1 && window.frame.height > 1
-                    && window.owningApplication != nil
-                    && window.owningApplication?.bundleIdentifier != Bundle.main.bundleIdentifier
-            }
-        } catch {
-            if visible && !Task.isCancelled { self.error = "No se pudo abrir el selector. \(error.localizedDescription)" }
+        busy = true
+        self.onCapture = onCapture
+
+        let picker = SCContentSharingPicker.shared
+        var options = SCContentSharingPickerConfiguration()
+        options.allowedPickerModes = [.singleWindow, .singleDisplay]
+        options.allowsChangingSelectedContent = false
+        if let identifier = Bundle.main.bundleIdentifier { options.excludedBundleIDs = [identifier] }
+        picker.defaultConfiguration = options
+        picker.add(self)
+        picker.isActive = true
+        if preferScreen { picker.present(using: .display) }
+        else { picker.present() }
+    }
+
+    func close() {
+        guard busy else { return }
+        captureTask?.cancel()
+        captureTask = nil
+        onCapture = nil
+        busy = false
+        let picker = SCContentSharingPicker.shared
+        picker.remove(self)
+        picker.isActive = false
+    }
+
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+        Task { @MainActor in
+            if captureTask == nil { close() }
         }
     }
 
-    private func capture() async {
-        guard visible, !busy, let selected else { return }
-        let filter: SCContentFilter
-        let name: String
-        switch selected {
-        case .window(let id):
-            guard let window = windows.first(where: { $0.windowID == id }) else { return }
-            filter = SCContentFilter(desktopIndependentWindow: window)
-            name = "Captura de ventana"
-        case .screen(let id):
-            guard let display = displays.first(where: { $0.displayID == id }) else { return }
-            filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
-            name = "Captura de pantalla"
+    nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
+        let message = error.localizedDescription
+        Task { @MainActor in
+            guard busy, captureTask == nil else { return }
+            self.error = "macOS no pudo abrir el selector de captura. \(message)"
+            close()
         }
-        busy = true
-        defer { busy = false }
+    }
+
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
+        Task { @MainActor in
+            guard busy, captureTask == nil else { return }
+            captureTask = Task { await capture(filter) }
+        }
+    }
+
+    private func capture(_ filter: SCContentFilter) async {
+        let size = filter.contentRect.size
+        let scale = min(CGFloat(filter.pointPixelScale), 1024 / max(1, size.width, size.height))
+        let options = SCStreamConfiguration()
+        options.width = max(1, Int(size.width * scale))
+        options.height = max(1, Int(size.height * scale))
+        options.showsCursor = false
+        options.ignoreShadowsSingleWindow = true
+        options.capturesAudio = false
+        options.captureMicrophone = false
+        options.pixelFormat = kCVPixelFormatType_32BGRA
         do {
-            let configuration = SCScreenshotConfiguration()
-            let size = filter.contentRect.size
-            let scale = min(CGFloat(filter.pointPixelScale), 1024 / max(1, size.width, size.height))
-            configuration.width = max(1, Int(size.width * scale))
-            configuration.height = max(1, Int(size.height * scale))
-            configuration.showsCursor = false
-            configuration.ignoreShadows = true
-            let output = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: configuration)
-            guard visible else { return }
-            guard let image = output.sdrImage else { throw ChatError("La captura está vacía.") }
-            onCapture(try ChatImage(image: image, name: name))
+            let image = try await CaptureFrame.take(from: filter, configuration: options)
+            try Task.checkCancellation()
+            let attachment = try ChatImage(image: image, name: filter.style == .window ? "Captura de ventana" : "Captura de pantalla")
+            let completion = onCapture
+            close()
+            completion?(attachment)
         } catch {
-            guard visible else { return }
-            self.selected = nil
-            self.error = "No se pudo capturar. \(error.localizedDescription)"
+            guard !Task.isCancelled else { return }
+            self.error = "macOS no pudo obtener la captura. \(error.localizedDescription)"
+            close()
         }
+    }
+}
+
+private final class CaptureFrame: NSObject, SCStreamDelegate, SCStreamOutput, Sendable {
+    private let continuation: AsyncThrowingStream<CGImage, Error>.Continuation
+
+    private init(_ continuation: AsyncThrowingStream<CGImage, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    @MainActor
+    static func take(from filter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
+        let (images, continuation) = AsyncThrowingStream<CGImage, Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let output = CaptureFrame(continuation)
+        let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
+        try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "Torii.CaptureFrame"))
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            continuation.finish(throwing: ChatError("No llegó ninguna imagen. Elige una pantalla o una ventana visible y vuelve a intentarlo."))
+        }
+        defer {
+            timeout.cancel()
+            continuation.finish()
+            try? stream.removeStreamOutput(output, type: .screen)
+        }
+        try await stream.startCapture()
+        var iterator = images.makeAsyncIterator()
+        let frame: Result<CGImage?, Error>
+        do { frame = .success(try await iterator.next()) }
+        catch { frame = .failure(error) }
+        try? await stream.stopCapture()
+        try Task.checkCancellation()
+        guard let image = try frame.get() else { throw ChatError("La captura está vacía.") }
+        return image
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        continuation.finish(throwing: error)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, buffer.isValid, let pixels = buffer.imageBuffer,
+              let info = (CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+              let status = info[.status] as? Int, status == SCFrameStatus.complete.rawValue else { return }
+        var image: CGImage?
+        let result = VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
+        guard result == noErr, let image else { return }
+        continuation.yield(image)
+        continuation.finish()
     }
 }

@@ -13,6 +13,7 @@
             mainGroup = A10000000000000000000002;
             productRefGroup = A10000000000000000000004;
             preferredProjectObjectVersion = 77;
+            packageReferences = (A10000000000000000000015);
             targets = (A10000000000000000000005);
         };
         A10000000000000000000002 = {
@@ -34,11 +35,12 @@
         A10000000000000000000005 = {
             isa = PBXNativeTarget;
             buildConfigurationList = A10000000000000000000009;
-            buildPhases = (A10000000000000000000007, A10000000000000000000014);
+            buildPhases = (A10000000000000000000007, A10000000000000000000018, A10000000000000000000014);
             buildRules = ();
             dependencies = ();
             fileSystemSynchronizedGroups = (A10000000000000000000003);
             name = Torii;
+            packageProductDependencies = (A10000000000000000000016);
             productName = Torii;
             productReference = A10000000000000000000006;
             productType = "com.apple.product-type.application";
@@ -60,6 +62,26 @@
             isa = PBXResourcesBuildPhase;
             buildActionMask = 2147483647;
             files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        A10000000000000000000015 = {
+            isa = XCRemoteSwiftPackageReference;
+            repositoryURL = "https://github.com/mgriebling/SwiftMath.git";
+            requirement = {kind = exactVersion; version = 1.7.3;};
+        };
+        A10000000000000000000016 = {
+            isa = XCSwiftPackageProductDependency;
+            package = A10000000000000000000015;
+            productName = SwiftMath;
+        };
+        A10000000000000000000017 = {
+            isa = PBXBuildFile;
+            productRef = A10000000000000000000016;
+        };
+        A10000000000000000000018 = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = (A10000000000000000000017);
             runOnlyForDeploymentPostprocessing = 0;
         };
         A10000000000000000000008 = {
@@ -109,8 +131,8 @@
                 INFOPLIST_FILE = Torii-Info.plist;
                 PRODUCT_BUNDLE_IDENTIFIER = "com.pabdan2003.bruma";
                 PRODUCT_NAME = Torii;
-                CURRENT_PROJECT_VERSION = 27;
-                MARKETING_VERSION = 0.8.1;
+                CURRENT_PROJECT_VERSION = 62;
+                MARKETING_VERSION = 0.13.15;
             };
             name = Debug;
         };
@@ -125,8 +147,8 @@
                 INFOPLIST_FILE = Torii-Info.plist;
                 PRODUCT_BUNDLE_IDENTIFIER = "com.pabdan2003.bruma";
                 PRODUCT_NAME = Torii;
-                CURRENT_PROJECT_VERSION = 27;
-                MARKETING_VERSION = 0.8.1;
+                CURRENT_PROJECT_VERSION = 62;
+                MARKETING_VERSION = 0.13.15;
             };
             name = Release;
         };

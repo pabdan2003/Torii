@@ -7,11 +7,20 @@ struct ChatView: View {
     @State private var pendingDeletion: Conversation?
     @State private var importsImage = false
     @State private var attachmentTarget: UUID?
+    @State private var importsDocument = false
+    @State private var documentAttachmentTarget: UUID?
     @FocusState private var composerFocused: Bool
     @State private var pasteMonitor: Any?
 
-    @Binding var showsAppearance: Bool
+    @Binding var showsSettings: Bool
     @Binding var showsKitsune: Bool
+    @State private var editsAccent = false
+    @State private var editsSearch = false
+    @State private var searchToken = ""
+    @State private var editsModels = false
+    @State private var importsModel = false
+    @State private var modelImportMessage: String?
+    @State private var searchSettingMessage: String?
     @State private var pet = KitsunePet()
     @AppStorage("toriiAccentHex") private var accentHex = ""
     @AppStorage("toriiAccent") private var legacyAccent = ""
@@ -29,17 +38,27 @@ struct ChatView: View {
         let text: String?
         var preferScreen = false
     }
+    private struct TerminalRequest: Identifiable {
+        let request: Request
+        let command: TerminalCommand
+        var id: UUID { request.id }
+    }
+    @State private var terminalRequest: TerminalRequest?
     private struct LaunchRequest {
         enum Target {
             case app
             case link(URL, detail: String, result: String, button: String)
             case document(URL)
             case shortcut(URL, name: String)
+            case macVersion
+            case fastfetch
+            case spotifyWrapped
         }
 
         let request: Request
         var app: DesktopApp?
         var target: Target = .app
+        var rememberAs: String?
 
         var button: String {
             switch target {
@@ -47,17 +66,26 @@ struct ChatView: View {
             case .link(_, _, _, let button): button
             case .document: "Abrir documento"
             case .shortcut: "Ejecutar atajo"
+            case .macVersion: "Abrir Terminal y consultar"
+            case .fastfetch: "Abrir Terminal y mostrar Fastfetch"
+            case .spotifyWrapped: "Abrir Spotify Wrapped"
             }
         }
 
         var confirmation: String {
             switch target {
-            case .app: "Torii abrirá «\(app?.name ?? "")» en este Mac."
+            case .app:
+                if let app, let rememberAs {
+                    "Abriré «\(app.name)» y recordaré su ubicación cuando pidas «\(rememberAs)».\n\(app.url.path)"
+                } else { "Torii abrirá «\(app?.name ?? "")» en este Mac." }
             case .link(let url, let detail, _, _): "\(detail)\n\(url.absoluteString)"
             case .document(let url): "Torii abrirá «\(url.lastPathComponent)» en \(app?.name ?? "la app elegida")."
             case .shortcut(_, let name):
                 if let app { "Torii abrirá «\(app.name)» y pedirá a Atajos ejecutar «\(name)»." }
                 else { "Torii pedirá a Atajos ejecutar «\(name)»." }
+            case .macVersion: "Torii abrirá Terminal, ejecutará \(MacVersionQuery.command) por separado y mostrará el resultado aquí."
+            case .fastfetch: "Torii abrirá Terminal, ejecutará Fastfetch por separado y convertirá su salida en una imagen para este chat."
+            case .spotifyWrapped: "Torii abrirá Spotify Wrapped en el navegador. Spotify muestra tu lista anual si está disponible en tu cuenta."
             }
         }
     }
@@ -86,6 +114,7 @@ struct ChatView: View {
     @State private var importAfterCapture: Request?
     @State private var pendingCaptureImport: Request?
     @State private var launchRequest: LaunchRequest?
+    @State private var unresolvedApp: (name: String, request: Request)?
 
     private var petMood: KitsuneMood {
         if let generation = chat.generation {
@@ -94,6 +123,13 @@ struct ChatView: View {
         if sourceRequest != nil || planningIn != nil || chat.desktopActionID != nil { return .thinking }
         if scenePhase != .active { return .asleep }
         return composerFocused ? .listening : .resting
+    }
+
+    private var petActivity: String? {
+        if sourceRequest != nil { return "Trabajando con un archivo" }
+        if launchRequest != nil { return "Esperando confirmación" }
+        if planningIn != nil || chat.desktopActionID != nil { return "Preparando una acción" }
+        return nil
     }
 
     var body: some View {
@@ -118,12 +154,30 @@ struct ChatView: View {
             .background {
                 Color(nsColor: .windowBackgroundColor).overlay(accent.opacity(0.035))
             }
+            .navigationTitle(chat.selected?.title ?? "Chat")
+            .toolbar {
+                if let conversation = chat.selected {
+                    ToolbarItem(placement: .primaryAction) {
+                        resourcesButton(conversation)
+                    }
+                }
+            }
         }
         .tint(accent)
         .onChange(of: showsKitsune, initial: true) { _, visible in
             pet.show(visible) { showsKitsune = false }
         }
         .onChange(of: petMood, initial: true) { _, state in pet.follow(state) }
+        .onChange(of: petActivity, initial: true) { _, activity in pet.activity = activity }
+        .onChange(of: showsSettings) { _, open in
+            if !open {
+                editsAccent = false
+                editsSearch = false
+                editsModels = false
+                searchToken = ""
+                searchSettingMessage = nil
+            }
+        }
         .onChange(of: chat.selectedID.flatMap { chat.notices[$0] }) { _, notice in
             if let notice,
                notice.hasPrefix("No ") || notice.hasPrefix("El modelo") || notice.hasPrefix("La solicitud") {
@@ -163,6 +217,11 @@ struct ChatView: View {
             pendingCaptureImport = nil
             attachmentTarget = nil
         }
+        .fileImporter(isPresented: $importsDocument, allowedContentTypes: [.item]) { result in
+            guard let id = documentAttachmentTarget else { return }
+            documentAttachmentTarget = nil
+            Task { await chat.attachDocument(result, to: id) }
+        }
         .sheet(item: $captureRequest, onDismiss: {
             if let request = importAfterCapture {
                 importAfterCapture = nil
@@ -183,6 +242,9 @@ struct ChatView: View {
                 captureRequest = nil
             }
             .tint(accent)
+        }
+        .sheet(item: $terminalRequest) { request in
+            terminalConfirmation(request)
         }
         .alert("Confirmar acción", isPresented: Binding(
             get: { launchRequest != nil },
@@ -263,6 +325,11 @@ struct ChatView: View {
 
     private var sidebar: some View {
         VStack(spacing: 8) {
+            Text("Torii")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 15)
+
             HStack(spacing: 6) {
                 Button {
                     chat.newChat()
@@ -317,6 +384,10 @@ struct ChatView: View {
             }
             .listStyle(.sidebar)
 
+            SystemConditionsView()
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+
             if let conversation = chat.selected {
                 ContextMeter(chat: chat, conversation: conversation,
                              draft: chat.drafts[conversation.id] ?? ChatState.Draft(), isReady: chat.status.isReady)
@@ -325,23 +396,122 @@ struct ChatView: View {
             }
 
             Button {
-                showsAppearance.toggle()
+                showsSettings.toggle()
             } label: {
-                Label("Apariencia", systemImage: "paintpalette")
+                Label("Configuración", systemImage: "gearshape")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.borderless)
             .padding(.horizontal, 14)
             .padding(.bottom, 12)
-            .popover(isPresented: $showsAppearance, arrowEdge: .top) {
+            .popover(isPresented: $showsSettings, arrowEdge: .top) {
+                settings
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    private var settings: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if editsAccent {
+                Button { editsAccent = false } label: {
+                    Label("Configuración", systemImage: "chevron.left")
+                }
+                .buttonStyle(.borderless)
                 AccentPicker(selection: Binding(
                     get: { accentSelection },
                     set: { accentHex = $0.hex }
                 ))
-                .tint(accent)
+            } else if editsModels {
+                Button { editsModels = false } label: {
+                    Label("Configuración", systemImage: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                LocalModelSetup(chat: chat, importing: importsModel, importMessage: modelImportMessage,
+                                importFolder: chooseModelFolder)
+            } else if editsSearch {
+                Button { editsSearch = false; searchToken = "" } label: {
+                    Label("Configuración", systemImage: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                Text("Brave Search").font(.headline)
+                Text("Añade tu clave para buscar en la web. Torii usa Wikipedia cuando la clave está vacía.")
+                    .font(.caption).foregroundStyle(.secondary)
+                SecureField("Clave de Brave Search", text: $searchToken)
+                HStack {
+                    Button("Guardar") { updateSearchCredential(searchToken) }
+                        .disabled(searchToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Quitar clave") { updateSearchCredential("") }
+                }
+                if let searchSettingMessage { Text(searchSettingMessage).font(.caption) }
+            } else {
+                Button { editsAccent = true } label: {
+                    Label("Apariencia", systemImage: "paintpalette")
+                }
+                .buttonStyle(.borderless)
+                Button { editsSearch = true } label: { Label("Búsqueda web", systemImage: "globe") }
+                    .buttonStyle(.borderless)
+                Button { editsModels = true } label: { Label("Modelos", systemImage: "cpu") }
+                    .buttonStyle(.borderless)
+                Toggle("Búsqueda automática", isOn: $chat.automaticWeb)
+                    .toggleStyle(.switch).controlSize(.small)
+                Toggle(isOn: $showsKitsune) {
+                    Label("Mascota flotante", systemImage: "pawprint")
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                Divider()
+                Text(chat.selected?.model.displayName ?? "Modelo local").font(.subheadline.weight(.medium))
+                HStack(alignment: .top, spacing: 8) {
+                    Label(chat.status.text, systemImage: chat.status.isReady ? "checkmark.circle" : "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Actualizar disponibilidad", systemImage: "arrow.clockwise", action: chat.refreshStatus)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .help("Actualizar disponibilidad")
+                }
             }
         }
-        .padding(.top, 8)
+        .frame(width: 270, height: 340, alignment: .topLeading)
+        .padding(14)
+        .tint(accent)
+    }
+
+    private func updateSearchCredential(_ token: String) {
+        do {
+            try SearchCredential.save(token)
+            searchSettingMessage = token.isEmpty ? "Ahora Torii usa Wikipedia." : "Clave guardada en el Llavero."
+            searchToken = ""
+        } catch {
+            searchSettingMessage = error.localizedDescription
+        }
+    }
+
+    private func chooseModelFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Importar modelo MLX"
+        panel.prompt = "Importar"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            importsModel = true
+            modelImportMessage = nil
+            editsModels = true
+            showsSettings = true
+            Task {
+                defer { importsModel = false }
+                do {
+                    let model = try await Task.detached { try LocalModel.importFolder(url) }.value
+                    try chat.addLocalModel(model)
+                    modelImportMessage = "Se añadió \(model.name). Elígelo en el selector del chat."
+                } catch {
+                    modelImportMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     private func conversationRow(_ conversation: Conversation) -> some View {
@@ -378,13 +548,9 @@ struct ChatView: View {
     }
 
     private func detail(_ conversation: Conversation) -> some View {
-        let status = chat.status
         let active = chat.generation?.conversationID == conversation.id ? chat.generation : nil
 
         return VStack(spacing: 0) {
-            header(status: status, conversation: conversation)
-            Divider()
-
             if conversation.turns.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "text.bubble.fill")
@@ -424,36 +590,20 @@ struct ChatView: View {
         }
     }
 
-    private func header(status: ModelStatus, conversation: Conversation) -> some View {
-        HStack(spacing: 11) {
-            Spacer()
-            Label(status.text, systemImage: status.isReady ? "checkmark.circle" : "exclamationmark.circle")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .help(status.text)
-            Button("Archivos y fuentes", systemImage: resourcesPinned ? "tray.fill" : "tray") {
-                if resourcesPinned {
-                    resourcesPinned = false
-                } else {
-                    showsChatResources.toggle()
-                }
+    private func resourcesButton(_ conversation: Conversation) -> some View {
+        Button("Archivos y fuentes", systemImage: resourcesPinned ? "tray.fill" : "tray") {
+            if resourcesPinned {
+                resourcesPinned = false
+            } else {
+                showsChatResources.toggle()
             }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .help(resourcesPinned ? "Ocultar Archivos y fuentes" : "Abrir Archivos y fuentes")
-                .popover(isPresented: $showsChatResources, arrowEdge: .top) {
-                    chatResources(conversation)
-                        .frame(width: 275)
-                }
-            Button(action: chat.refreshStatus) { Image(systemName: "arrow.clockwise") }
-                .buttonStyle(.borderless)
-                .help("Actualizar disponibilidad")
-                .accessibilityLabel("Actualizar disponibilidad")
         }
-        .padding(.horizontal, 24)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        .labelStyle(.iconOnly)
+        .help(resourcesPinned ? "Ocultar Archivos y fuentes" : "Abrir Archivos y fuentes")
+        .popover(isPresented: $showsChatResources, arrowEdge: .bottom) {
+            chatResources(conversation)
+                .frame(width: 275)
+        }
     }
 
     private func chatResources(_ conversation: Conversation) -> some View {
@@ -593,6 +743,9 @@ struct ChatView: View {
                         VStack(alignment: .leading, spacing: 16) {
                             VStack(alignment: .leading, spacing: 8) {
                                 if let image = turn.image { imagePreview(image, height: 165) }
+                                if let document = turn.document {
+                                    Label(document.name, systemImage: "doc.text").font(.callout)
+                                }
                                 if !turn.prompt.isEmpty { Text(turn.prompt).textSelection(.enabled) }
                             }
                             .padding(.horizontal, 14)
@@ -617,15 +770,20 @@ struct ChatView: View {
                                              ? "Ejecutando acción…" : "El resultado de esta acción no se registró."))
                                             .textSelection(.enabled)
                                     }
+                                    if let image = turn.resultImage { imagePreview(image, height: 265, width: 480) }
                                 }
                             } else if turn.isDesktopAction != true, let claim = turn.reportedFileLocation {
                                 Label("El guardado de «\(claim.lastPathComponent)» quedó sin confirmar.",
                                       systemImage: "exclamationmark.circle")
                                     .foregroundStyle(.secondary)
                             } else if let answer = turn.answer {
-                                response(answer, model: turn.answeredBy ?? .system)
+                                let oldLimitNotice = "\n\n[Respuesta detenida por el límite de generación de esta prueba.]"
+                                let hasOldLimitNotice = answer.hasSuffix(oldLimitNotice)
+                                response(hasOldLimitNotice ? String(answer.dropLast(oldLimitNotice.count)) : answer,
+                                         model: turn.answeredBy ?? .system, sources: turn.webSources ?? [],
+                                         reachedOutputLimit: turn.reachedOutputLimit == true || hasOldLimitNotice)
                             } else if let active, active.turnID == turn.id {
-                                response(active.text, model: .system)
+                                response(active.text, model: active.model)
                             }
                         }
                     }
@@ -687,9 +845,10 @@ struct ChatView: View {
         }
     }
 
-    private func response(_ text: String, model: ChatModel) -> some View {
+    private func response(_ text: String, model: ChatModel, sources: [ChatWebSource] = [],
+                          reachedOutputLimit: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(model == .system ? "Modelo local" : "Modelo anterior", systemImage: "cpu")
+            Label(model.displayName, systemImage: "cpu")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
             if text.isEmpty {
@@ -698,7 +857,18 @@ struct ChatView: View {
                     Text("Generando respuesta…").foregroundStyle(.secondary)
                 }
             } else {
-                Text(text).lineSpacing(4).textSelection(.enabled)
+                MathResponse(text: text)
+                if reachedOutputLimit {
+                    Label("Se alcanzó el límite de esta respuesta.", systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !sources.isEmpty {
+                    Text("Fuentes consultadas").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(Array(sources.enumerated()), id: \.offset) { index, source in
+                        Link("[\(index + 1)] \(source.title)", destination: source.url).font(.callout)
+                    }
+                }
             }
         }
     }
@@ -714,6 +884,21 @@ struct ChatView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                if let unresolvedApp, unresolvedApp.request.conversation == id, unresolvedApp.request.text == draft.text {
+                    Button("Elegir app…") { chooseApp(named: unresolvedApp.name, for: unresolvedApp.request) }
+                        .buttonStyle(.borderless)
+                }
+            }
+
+            if conversation.model.usesAgentTools && !status.isReady {
+                HStack(spacing: 8) {
+                    if status.isPreparing { ProgressView().controlSize(.small) }
+                    Text(status.text).foregroundStyle(.secondary)
+                    if !status.isPreparing {
+                        Button("Reintentar", action: chat.refreshStatus).buttonStyle(.borderless)
+                    }
+                }
+                .font(.caption)
             }
 
             if conversation.turns.last.map({ $0.answer == nil && $0.isDesktopAction != true }) == true, active == nil {
@@ -722,6 +907,26 @@ struct ChatView: View {
             }
 
             VStack(alignment: .leading, spacing: 9) {
+                if let document = draft.document {
+                    HStack {
+                        Label(document.name, systemImage: "doc.text").lineLimit(1)
+                        if document.truncated { Text("Extracto").foregroundStyle(.secondary) }
+                        Button("Quitar archivo", systemImage: "xmark.circle.fill") { chat.drafts[id]?.document = nil }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    }.font(.callout)
+                }
+                if draft.researchesWeb {
+                    HStack(spacing: 8) {
+                        Image(systemName: "globe").foregroundStyle(accent).accessibilityHidden(true)
+                        TextField("Términos de búsqueda (opcional)", text: Binding(
+                            get: { chat.drafts[id]?.searchTerms ?? "" },
+                            set: { chat.drafts[id, default: ChatState.Draft()].searchTerms = $0 }
+                        ))
+                        .textFieldStyle(.plain)
+                        .help("Si lo dejas vacío, Torii busca el texto del mensaje.")
+                    }
+                    .font(.callout)
+                }
                 if let image = draft.image {
                     HStack(spacing: 9) {
                         attachmentThumbnail(image, size: 44)
@@ -778,13 +983,29 @@ struct ChatView: View {
                     .disabled(!status.acceptsImages)
                     .help(status.acceptsImages ? "Adjuntar o sustituir la imagen. También puedes pegarla con ⌘V." : "El modelo seleccionado no admite adjuntos en este momento")
 
+                    Button("Leer archivo", systemImage: "doc.badge.plus") {
+                        documentAttachmentTarget = id
+                        importsDocument = true
+                    }
+                    .labelStyle(.iconOnly)
+                    .help("Leer un PDF con texto o un archivo UTF-8")
+
+                    Button(draft.researchesWeb ? "Desactivar búsqueda web" : "Investigar en internet",
+                           systemImage: draft.researchesWeb ? "globe.badge.chevron.backward" : "globe") {
+                        chat.drafts[id, default: ChatState.Draft()].researchesWeb.toggle()
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(draft.researchesWeb ? accent : .secondary)
+                    .help("Envía solo la consulta a Wikipedia o al buscador Brave configurado")
+
                     Button {
                         captureRequest = Request(conversation: id, text: nil)
                     } label: {
                         Image(systemName: "macwindow.badge.plus")
                     }
-                    .accessibilityLabel("Capturar ventana")
-                    .help("Capturar una ventana como adjunto")
+                    .accessibilityLabel("Capturar pantalla o ventana")
+                    .help("Elegir una pantalla o ventana para adjuntarla al chat")
 
                     Menu {
                         Button("Generar código", systemImage: "chevron.left.forwardslash.chevron.right") {
@@ -822,9 +1043,17 @@ struct ChatView: View {
                     .help("Generar código o editar un archivo")
 
                     Spacer()
-                    Picker("Modelo", selection: Binding.constant(ChatModel.system)) {
-                        Text("Modelo local").tag(ChatModel.system)
+                    Picker("Modelo", selection: Binding(
+                        get: { conversation.model },
+                        set: { chat.selectModel($0, in: id) }
+                    )) {
+                        Text(ChatModel.system.displayName).tag(ChatModel.system)
+                        Text(ChatModel.qwen.displayName).tag(ChatModel.qwen)
+                        ForEach(chat.localModels, id: \.self) { profile in
+                            Text(profile.name).help(profile.endpoint?.absoluteString ?? "Pesos MLX importados").tag(ChatModel.local(profile))
+                        }
                     }
+                    .disabled(chat.generation != nil)
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .fixedSize()
@@ -887,7 +1116,40 @@ struct ChatView: View {
               planningIn == nil, sourceRequest == nil else { return }
         let draft = chat.drafts[id] ?? ChatState.Draft()
         guard let conversation = chat.conversations.first(where: { $0.id == id }) else { return }
+        if draft.document != nil || draft.researchesWeb {
+            chat.send(in: id)
+            return
+        }
+        if let status = TerminalCommand.statusAnswer(to: draft.text, after: conversation.turns) {
+            Task {
+                await chat.performDesktopAction(in: id, original: draft.text) { status }
+            }
+            return
+        }
+        if draft.image == nil, FastfetchQuery.matches(draft.text) {
+            if let terminal = resolve("Terminal", in: id) {
+                launchRequest = LaunchRequest(request: Request(conversation: id, text: draft.text),
+                                              app: terminal, target: .fastfetch)
+            }
+            return
+        }
+        if draft.image == nil, MacVersionQuery.asksForInstructions(draft.text) {
+            chat.send(in: id, localAnswer: MacVersionQuery.guidance)
+            return
+        }
+        let previous = conversation.turns.last
+        if draft.image == nil, MacVersionQuery.requestsExecution(draft.text, previousPrompt: previous?.answer == nil ? nil : previous?.prompt) {
+            if let terminal = resolve("Terminal", in: id) {
+                launchRequest = LaunchRequest(request: Request(conversation: id, text: draft.text),
+                                              app: terminal, target: .macVersion)
+            }
+            return
+        }
         do {
+            if draft.image == nil, let command = try TerminalCommand.requested(in: draft.text, after: conversation.turns) {
+                terminalRequest = TerminalRequest(request: Request(conversation: id, text: draft.text), command: command)
+                return
+            }
             if let creation = try FileCreation.parse(draft.text) {
                 createFile(creation, prompt: draft.text, in: id)
                 return
@@ -916,11 +1178,32 @@ struct ChatView: View {
             startSource(mode, instruction: draft.text, in: id)
             return
         }
-        guard let intent = DesktopIntent(text: draft.text) else {
+        let intent = DesktopIntent(text: draft.text)
+        let previousPrompt = previous?.prompt
+        let spotifyContext = previousPrompt.map(SpotifyRequest.isMentioned(in:)) ?? false
+        if draft.image == nil, chat.status.isReady,
+           SpotifyRequest.isMentioned(in: draft.text) || (intent == nil && spotifyContext) {
+            planningIn = id
+            chat.showNotice("Interpretando tu solicitud…", in: id)
+            Task {
+                let interpreted = await DesktopInterpreter.interpretSpotify(draft.text, previous: previousPrompt)
+                planningIn = nil
+                chat.clearNotice(in: id)
+                guard chat.selectedID == id, chat.drafts[id]?.text == draft.text,
+                      chat.drafts[id]?.image == nil else { return }
+                if let interpreted {
+                    prepare(interpreted, for: Request(conversation: id, text: draft.text))
+                } else {
+                    chat.send(in: id)
+                }
+            }
+            return
+        }
+        guard let intent else {
             chat.send(in: id)
             return
         }
-        prepare(intent, for: Request(conversation: id, text: draft.text))
+        prepare(intent, for: Request(conversation: id, text: draft.text), automaticallyOpens: true)
     }
 
     private func createFile(_ creation: FileCreation, prompt: String, in id: UUID) {
@@ -979,26 +1262,78 @@ struct ChatView: View {
                                       codeFile: codeFile)
     }
 
-    private func prepare(_ intent: DesktopIntent, for request: Request) {
+    private func prepare(_ intent: DesktopIntent, for request: Request, automaticallyOpens: Bool = false) {
         let id = request.conversation
         switch intent {
         case .capture(let screen):
             captureRequest = Request(conversation: id, text: request.text, preferScreen: screen)
         case .openApp(let name):
-            if let app = resolve(name, in: id) { launchRequest = LaunchRequest(request: request, app: app) }
+            unresolvedApp = nil
+            if let conversation = chat.selected, conversation.model.usesAgentTools, chat.canSend(conversation) {
+                chat.send(in: id)
+                return
+            }
+            lookupApp(name, for: request) { app, ambiguous in
+                if let app {
+                    let launch = LaunchRequest(request: request, app: app)
+                    if automaticallyOpens { openApp(launch) }
+                    else { launchRequest = launch }
+                } else {
+                    unresolvedApp = (name, request)
+                    showAppLookupFailure(name, ambiguous: ambiguous, in: id)
+                }
+            }
+        case .findApp(let name):
+            guard let text = request.text else { return }
+            lookupApp(name, for: request) { app, ambiguous in
+                let answer: String
+                if let app {
+                    answer = "Encontré «\(app.name)» en \(app.url.deletingLastPathComponent().path)."
+                } else if ambiguous {
+                    answer = "Encontré más de una aplicación llamada «\(name)». Usa «Abre \(name)» y elige la que quieres usar."
+                } else {
+                    answer = "No encontré «\(name)» en las ubicaciones que macOS me permite consultar. Puedes pedir «Abre \(name)» para elegir el archivo .app."
+                }
+                Task { await chat.performDesktopAction(in: id, original: text) { answer } }
+            }
+        case .spotify(let action):
+            switch action {
+            case .personalTop:
+                chat.send(in: id, localAnswer: "Para leer tu ranking personal, Torii necesita que vincules tu cuenta de Spotify. Puedes abrir Spotify y consultar tu perfil. Si buscas la lista anual, pídeme que abra tu Spotify Wrapped.")
+            case .wrapped(let year):
+                if let year, year != Calendar.current.component(.year, from: .now) {
+                    chat.send(in: id, localAnswer: "Busca «Tus canciones más escuchadas de \(year)» en Tu biblioteca de Spotify. Torii todavía no puede consultar tus playlists personales.")
+                } else {
+                    launchRequest = LaunchRequest(request: request, target: .spotifyWrapped)
+                }
+            case .search(let query, let playbackRequested):
+                guard let app = resolve("Spotify", in: id), let url = SpotifyRequest.searchURL(for: query) else { return }
+                let explanation = playbackRequested ? " Para reproducir, elige el artista o la canción en Spotify." : ""
+                launchRequest = LaunchRequest(request: request, app: app, target: .link(
+                    url, detail: "Torii buscará «\(query)» en Spotify.\(explanation)",
+                    result: "Abrí la búsqueda de «\(query)» en Spotify.\(explanation)", button: "Buscar en Spotify"
+                ))
+            }
         case .search(let query, let browser, let site):
             if let app = resolve(browser, in: id) { prepareSearch(query, site: site, using: app, request: request) }
         case .openPage(let name, let destination):
-            guard let app = resolve(name, in: id) else { return }
-            if let url = WebDestination.url(for: destination) {
-                launchRequest = LaunchRequest(request: request, app: app, target: .link(
-                    url, detail: "Torii abrirá «\(destination)» en \(app.name).",
-                    result: "Abrí «\(destination)» en \(app.name).", button: "Abrir página"
-                ))
-            } else if destination.contains("://") {
-                chat.showNotice("Solo puedo abrir direcciones web HTTP o HTTPS válidas.", in: id)
-            } else {
-                prepareSearch(destination, site: .google, using: app, request: request)
+            lookupApp(name, for: request) { app, ambiguous in
+                guard let app else {
+                    showAppLookupFailure(name, ambiguous: ambiguous, in: id)
+                    return
+                }
+                if let url = WebDestination.url(for: destination) {
+                    let launch = LaunchRequest(request: request, app: app, target: .link(
+                        url, detail: "Torii abrirá «\(destination)» en \(app.name).",
+                        result: "Abrí «\(destination)» en \(app.name).", button: "Abrir página"
+                    ))
+                    if automaticallyOpens { openApp(launch) }
+                    else { launchRequest = launch }
+                } else if destination.contains("://") {
+                    chat.showNotice("Solo puedo abrir direcciones web HTTP o HTTPS válidas.", in: id)
+                } else {
+                    prepareSearch(destination, site: .google, using: app, request: request)
+                }
             }
         case .openDocument(let name, let document):
             guard let app = resolve(name, in: id) else { return }
@@ -1010,6 +1345,10 @@ struct ChatView: View {
             guard name == nil || app != nil, let url = shortcutURL(named: shortcut) else { return }
             launchRequest = LaunchRequest(request: request, app: app, target: .shortcut(url, name: shortcut))
         case .useApp(let name, let instruction):
+            if ["moon", "moon eda"].contains(name.lowercased()), chat.selected?.model.usesAgentTools == true {
+                chat.send(in: id)
+                return
+            }
             guard resolve(name, in: id) != nil else { return }
             planningIn = id
             chat.showNotice("Interpretando qué hacer en \(name)…", in: id)
@@ -1026,6 +1365,53 @@ struct ChatView: View {
                 } else {
                     chat.showNotice("Todavía no puedo hacer «\(instruction)» dentro de \(name). Puedo abrir enlaces o archivos, buscar en la web o ejecutar un atajo que ya tengas en macOS.", in: id)
                 }
+            }
+        }
+    }
+
+    private func lookupApp(_ name: String, for request: Request, completion: @escaping (DesktopApp?, Bool) -> Void) {
+        if let app = DesktopApp.resolve(name) {
+            completion(app, false)
+            return
+        }
+        let id = request.conversation
+        planningIn = id
+        chat.showNotice("Buscando «\(name)» en este Mac…", in: id)
+        Task {
+            let urls = await Task.detached { DesktopApp.indexedAppURLs(named: name) }.value
+            planningIn = nil
+            chat.clearNotice(in: id)
+            guard chat.selectedID == id, chat.drafts[id]?.text == request.text else { return }
+            let candidates = Set(urls).compactMap { try? DesktopApp.selected(at: $0) }
+            completion(candidates.count == 1 ? candidates.first : nil, candidates.count > 1)
+        }
+    }
+
+    private func showAppLookupFailure(_ name: String, ambiguous: Bool, in id: UUID) {
+        chat.showNotice(ambiguous
+            ? "Encontré más de una app llamada «\(name)»."
+            : "No encontré «\(name)» en las ubicaciones que macOS me permite consultar.", in: id)
+    }
+
+    private func chooseApp(named name: String, for request: Request) {
+        let panel = NSOpenPanel()
+        panel.message = "Elige el archivo .app para «\(name)»."
+        panel.prompt = "Elegir app"
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.treatsFilePackagesAsDirectories = false
+        planningIn = request.conversation
+        panel.begin { response in
+            planningIn = nil
+            guard response == .OK, let url = panel.url,
+                  chat.selectedID == request.conversation,
+                  chat.drafts[request.conversation]?.text == request.text else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let app = try DesktopApp.selected(at: url)
+                launchRequest = LaunchRequest(request: request, app: app, rememberAs: name)
+            } catch {
+                chat.showNotice(error.localizedDescription, in: request.conversation)
             }
         }
     }
@@ -1047,14 +1433,90 @@ struct ChatView: View {
         ))
     }
 
+    private func terminalConfirmation(_ request: TerminalRequest) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Ejecutar comandos en Terminal").font(.headline)
+            Text("Torii usará la pestaña activa de Terminal si está libre. Los comandos empezarán en tu carpeta de inicio con \(request.command.shell).")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView([.horizontal, .vertical]) {
+                Text(verbatim: request.command.text)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 190)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Spacer()
+                Button("Cancelar", role: .cancel) { terminalRequest = nil }
+                Button("Ejecutar en Terminal") {
+                    terminalRequest = nil
+                    runTerminal(request)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 600)
+        .tint(accent)
+    }
+
+    private func runTerminal(_ pending: TerminalRequest) {
+        guard let prompt = pending.request.text, chat.drafts[pending.request.conversation]?.text == prompt else { return }
+        Task {
+            await chat.performDesktopAction(in: pending.request.conversation, original: prompt) {
+                do {
+                    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+                        return "No encontré la app Terminal."
+                    }
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+                    try await Task.detached { try pending.command.dispatch() }.value
+                    return TerminalCommand.submittedMessage
+                } catch {
+                    return "\(TerminalCommand.failurePrefix) \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
     private func openApp(_ launch: LaunchRequest) {
         guard let text = launch.request.text else { return }
+        if case .fastfetch = launch.target, let terminal = launch.app {
+            Task {
+                await chat.performDesktopAction(in: launch.request.conversation, original: text, reporting: {
+                    do {
+                        let config = NSWorkspace.OpenConfiguration()
+                        config.activates = true
+                        _ = try await NSWorkspace.shared.openApplication(at: terminal.url, configuration: config)
+                    } catch {
+                        return ("No pude abrir Terminal. \(error.localizedDescription)", nil)
+                    }
+                    do {
+                        let output = try await Task.detached { try FastfetchQuery.read() }.value
+                        let image = try fastfetchImage(output)
+                        return ("Abrí Terminal. Esta imagen muestra la salida de Fastfetch ejecutado desde Torii.", image)
+                    } catch {
+                        return ("Abrí Terminal. \(error.localizedDescription)", nil)
+                    }
+                })
+            }
+            return
+        }
         Task {
             await chat.performDesktopAction(in: launch.request.conversation, original: text) {
                 let workspace = NSWorkspace.shared
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = true
                 do {
+                    if case .spotifyWrapped = launch.target {
+                        return workspace.open(SpotifyRequest.wrappedURL)
+                            ? "Abrí Spotify Wrapped. En Spotify, busca la playlist «Tus canciones más escuchadas» de tu cuenta."
+                            : "No pude abrir Spotify Wrapped. Puedes entrar desde spotify.com/wrapped."
+                    }
                     if case .shortcut(let url, let name) = launch.target {
                         if let app = launch.app {
                             _ = try await workspace.openApplication(at: app.url, configuration: config)
@@ -1063,10 +1525,24 @@ struct ChatView: View {
                         return "Pedí a Atajos ejecutar «\(name)»."
                     }
                     guard let app = launch.app else { return "No hay una app para esta acción." }
+                    let accessed = app.url.startAccessingSecurityScopedResource()
+                    defer { if accessed { app.url.stopAccessingSecurityScopedResource() } }
                     switch launch.target {
                     case .app:
                         _ = try await workspace.openApplication(at: app.url, configuration: config)
+                        if let name = launch.rememberAs {
+                            do { try DesktopApp.remember(app.url, as: name) }
+                            catch { return "Abrí «\(app.name)». No pude recordar su ubicación: \(error.localizedDescription)" }
+                        }
                         return "Abrí «\(app.name)»."
+                    case .macVersion:
+                        _ = try await workspace.openApplication(at: app.url, configuration: config)
+                        do {
+                            let version = try await Task.detached { try MacVersionQuery.read() }.value
+                            return "Abrí Terminal. Ejecuté \(MacVersionQuery.command) desde Torii y obtuve macOS \(version)."
+                        } catch {
+                            return "Abrí Terminal, pero Torii no pudo consultar la versión. \(MacVersionQuery.guidance)"
+                        }
                     case .link(let url, _, let result, _):
                         _ = try await workspace.open([url], withApplicationAt: app.url, configuration: config)
                         return result
@@ -1077,12 +1553,35 @@ struct ChatView: View {
                         return "Abrí «\(url.lastPathComponent)» en \(app.name)."
                     case .shortcut:
                         return "No se pudo preparar el atajo."
+                    case .fastfetch:
+                        return "No se pudo preparar Fastfetch."
+                    case .spotifyWrapped:
+                        return "No se pudo abrir Spotify Wrapped."
                     }
                 } catch {
                     return "No se pudo completar la acción. \(error.localizedDescription)"
                 }
             }
         }
+    }
+
+    private func fastfetchImage(_ output: String) throws -> ChatImage {
+        let content = VStack(alignment: .leading, spacing: 11) {
+            Label("Fastfetch", systemImage: "terminal")
+                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color(red: 0.57, green: 0.86, blue: 0.75))
+            Text(verbatim: output)
+                .font(.system(size: 13, design: .monospaced))
+                .lineSpacing(4)
+                .foregroundStyle(.white)
+        }
+        .padding(17)
+        .background(Color(red: 0.08, green: 0.10, blue: 0.12))
+        let renderer = ImageRenderer(content: content)
+        renderer.proposedSize = ProposedViewSize(width: 440, height: nil)
+        renderer.scale = 2
+        guard let image = renderer.cgImage else { throw ChatError("No pude preparar la imagen de Fastfetch.") }
+        return try ChatImage(image: image, name: "Resultado de Fastfetch")
     }
 
     @ViewBuilder
@@ -1102,12 +1601,12 @@ struct ChatView: View {
     }
 
     @ViewBuilder
-    private func imagePreview(_ image: ChatImage, height: CGFloat) -> some View {
+    private func imagePreview(_ image: ChatImage, height: CGFloat, width: CGFloat = 275) -> some View {
         if let thumbnail = NSImage(data: image.jpeg) {
             Image(nsImage: thumbnail)
                 .resizable()
                 .scaledToFit()
-                .frame(maxWidth: 275, maxHeight: height)
+                .frame(maxWidth: width, maxHeight: height)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .accessibilityLabel("Imagen adjunta, \(image.name)")
         } else {
@@ -1117,8 +1616,81 @@ struct ChatView: View {
 }
 
 
+private struct LocalModelSetup: View {
+    let chat: ChatState
+    let importing: Bool
+    let importMessage: String?
+    let importFolder: () -> Void
+    @State private var pendingRemoval: LocalModel?
+    @State private var removalError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Modelos locales").font(.headline)
+            Text("Elige una carpeta MLX con los pesos y el tokenizador.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Importar carpeta MLX…", action: importFolder)
+                    .disabled(importing)
+                if importing { ProgressView().controlSize(.small).accessibilityLabel("Copiando pesos MLX") }
+            }
+            if let importMessage {
+                Text(importMessage).font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            Label("\(ChatModel.qwen.displayName) integrado", systemImage: "cpu")
+                .font(.caption).foregroundStyle(.secondary)
+            if !chat.localModels.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(chat.localModels, id: \.self) { model in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(model.name).lineLimit(2)
+                                if let id = model.importID {
+                                    Text("Copia importada · \(id.uuidString.prefix(8))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Button("Quitar", systemImage: "trash") { pendingRemoval = model }
+                                    .controlSize(.small)
+                                    .accessibilityLabel("Quitar \(model.name)")
+                                    .help("Quitar del selector")
+                                    .disabled(importing || chat.generation != nil)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+            }
+            if let removalError {
+                Text(removalError).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .alert("¿Quitar modelo?", isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { model in
+            Button("Quitar", role: .destructive) {
+                do {
+                    try chat.removeLocalModel(model)
+                    removalError = nil
+                } catch {
+                    removalError = error.localizedDescription
+                }
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: { model in
+            Text(model.importID == nil
+                 ? "Se quitará «\(model.name)» del selector. Conservarás tus chats."
+                 : "Se quitará «\(model.name)» del selector y se eliminará la copia de sus pesos en Torii. Conservarás la carpeta original y tus chats.")
+        }
+    }
+}
+
 private struct ContextMeter: View {
     struct Input: Equatable {
+        let model: ChatModel
         let turns: [ChatTurn]
         let draft: ChatState.Draft
         let enabled: Bool
@@ -1132,8 +1704,8 @@ private struct ContextMeter: View {
     @State private var measuredInput: Input?
 
     var body: some View {
-        let input = Input(turns: conversation.turns, draft: draft, enabled: isReady)
-        let latest = conversation.turns.last { $0.answeredBy == .system && $0.contextUsage != nil }
+        let input = Input(model: conversation.model, turns: conversation.turns, draft: draft, enabled: isReady)
+        let latest = conversation.turns.last { $0.answeredBy == conversation.model && $0.contextUsage != nil }
         let current = measuredInput == input ? measured : nil
         let usage = current ?? latest?.contextUsage
         let title = if current == nil {
@@ -1143,7 +1715,9 @@ private struct ContextMeter: View {
         } else {
             "Contexto con borrador"
         }
-        let percentage = usage?.fraction.formatted(.percent.precision(.fractionLength(0)))
+        let percentage = usage.map {
+            $0.fraction.formatted(.percent.precision(.fractionLength(conversation.model.usesAgentTools ? 1 : 0)))
+        }
         let summary = if let usage, let percentage {
             "\(percentage), \(usage.tokens) de \(usage.limit) tokens"
         } else {

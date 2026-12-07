@@ -3,3 +3,17 @@
 DerivedData/
 xcuserdata/
 *.xcuserstate
+
+# Local runtimes, models, and build products
+.venv*/
+__pycache__/
+*.pyc
+*.app/
+*.dmg
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.onnx
+*.mlmodelc/
+/research/moon-model/

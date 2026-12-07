@@ -8,11 +8,11 @@ enum KitsuneMood: Equatable {
     var label: String {
         switch self {
         case .resting: "En reposo"
-        case .thinking: "Pensando"
-        case .responding: "Respondiendo"
-        case .listening: "Escuchando"
-        case .confused: "Confundido"
-        case .asleep: "Dormido"
+        case .thinking: "Pensando…"
+        case .responding: "Respondiendo…"
+        case .listening: "Esperando tu mensaje"
+        case .confused: "Algo salió mal"
+        case .asleep: "Durmiendo…"
         }
     }
 }
@@ -21,12 +21,20 @@ enum KitsuneMood: Equatable {
 @Observable
 final class KitsunePet {
     private(set) var mood: KitsuneMood = .resting
+    private(set) var isVisible = false
+    var activity: String?
     private var chatMood: KitsuneMood = .resting
     private var manualSleep = false
     @ObservationIgnored private var panel: NSPanel?
     @ObservationIgnored private var reaction: Task<Void, Never>?
 
+    var status: String {
+        if mood == chatMood, mood != .asleep, let activity { return activity }
+        return mood.label
+    }
+
     func show(_ visible: Bool, onHide: @escaping () -> Void) {
+        isVisible = visible
         if !visible {
             panel?.orderOut(nil)
             return
@@ -91,7 +99,7 @@ final class KitsunePet {
 
     func openTorii() {
         NSApp.activate()
-        if let window = NSApp.windows.first(where: { $0.title == "Torii" && !($0 is NSPanel) }) {
+        if let window = NSApp.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
         }
@@ -155,7 +163,8 @@ private final class KitsuneHost: NSHostingView<KitsuneArtwork> {
 }
 
 private struct KitsuneArtwork: View {
-    static let size = CGSize(width: 184, height: 174)
+    private static let portraitSize = CGSize(width: 184, height: 174)
+    static let size = CGSize(width: portraitSize.width, height: portraitSize.height + 36)
     let pet: KitsunePet
     let onHide: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -172,13 +181,33 @@ private struct KitsuneArtwork: View {
 
     var body: some View {
         let mood = pet.mood
-        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion || mood == .resting || mood == .listening || mood == .confused)) { time in
-            let t = reduceMotion ? 0 : time.date.timeIntervalSinceReferenceDate
-            Canvas { context, size in
-                draw(context, size: size, mood: mood, time: t)
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                Text(pet.status)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(.primary.opacity(0.14)) }
+                Image(systemName: "triangle.fill")
+                    .font(.system(size: 8))
+                    .rotationEffect(.degrees(180))
+                    .foregroundStyle(.regularMaterial)
             }
-            .rotationEffect(.degrees(mood == .asleep ? -7 : mood == .confused ? 7 : mood == .listening ? -3 : 0))
-            .scaleEffect(mood == .asleep && !reduceMotion ? 0.985 + sin(t * 1.7) * 0.012 : 1)
+            .frame(height: 36)
+            .offset(x: -10)
+
+            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion || !pet.isVisible)) { time in
+                let t = reduceMotion ? 0 : time.date.timeIntervalSinceReferenceDate
+                let breath = reduceMotion ? 0 : sin(t * (mood == .asleep ? 1.45 : 1.85))
+                Canvas { context, size in
+                    draw(context, size: size, mood: mood, time: t)
+                }
+                .rotationEffect(.degrees(mood == .asleep ? -7 : mood == .confused ? 7 : mood == .listening ? -3 : 0))
+                .scaleEffect(x: 1 + breath * 0.008, y: 1 + breath * 0.024, anchor: UnitPoint(x: 0.45, y: 0.87))
+            }
+            .frame(width: Self.portraitSize.width, height: Self.portraitSize.height)
         }
         .frame(width: Self.size.width, height: Self.size.height)
         .shadow(color: .black.opacity(0.3), radius: 5, y: 3)
@@ -189,7 +218,7 @@ private struct KitsuneArtwork: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Mascota Torii")
-        .accessibilityValue(pet.mood.label)
+        .accessibilityValue(pet.status)
         .accessibilityAction(named: Text("Dormir o despertar"), pet.toggleSleep)
         .accessibilityAction(named: Text("Abrir Torii"), pet.openTorii)
     }
